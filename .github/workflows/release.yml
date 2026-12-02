@@ -134,6 +134,10 @@ jobs:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: '14742923'
+          log-accepted-android-sdk-licenses: false
       - name: Prepare the Android toolchain
         run: |
           flutter config --jdk-dir "$JAVA_HOME"
