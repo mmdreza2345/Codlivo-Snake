@@ -1,0 +1,275 @@
+name: Native release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: '3.44.0'
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Validate the release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match tag to pubspec.yaml
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -nE 's/^version:[[:space:]]*([^+[:space:]]+).*$/\1/p' pubspec.yaml)
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$RELEASE_TAG" != "v$version" ]]; then
+            echo "::error::Expected a version tag matching pubspec.yaml (v$version)."
+            exit 1
+          fi
+
+  linux:
+    name: Linux x86-64
+    needs: [verify, version]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.version.result == 'success' || needs.version.result == 'skipped') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev libstdc++-12-dev
+      - name: Build the application
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter build linux --release --no-pub \
+            --dart-define="CODLIVO_REPOSITORY_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+      - name: Package and check the Linux distributions
+        run: |
+          ./scripts/package-linux.sh build/linux/x64/release/bundle dist
+          gzip -t dist/codlivo-snake-linux-x64.tar.gz
+          test "$(dpkg-deb --field dist/codlivo-snake-linux-x64.deb Architecture)" = amd64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codlivo-packages-linux-x64
+          path: |
+            dist/codlivo-snake-linux-x64.tar.gz
+            dist/codlivo-snake-linux-x64.deb
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows x86-64
+    needs: [verify, version]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.version.result == 'success' || needs.version.result == 'skipped') }}
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Resolve locked dependencies
+        run: flutter pub get --enforce-lockfile
+      - name: Build the application
+        run: |
+          flutter build windows --release --no-pub "--dart-define=CODLIVO_REPOSITORY_URL=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+      - name: Package and check the Windows distributions
+        run: |
+          ./scripts/package-windows.ps1 -BundleDirectory build/windows/x64/runner/Release -OutputDirectory dist
+          foreach ($name in 'codlivo-snake-windows-x64.zip', 'codlivo-snake-windows-x64-setup.exe') {
+            $file = Get-Item "dist/$name"
+            if ($file.Length -eq 0) { throw "Empty package: $name" }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codlivo-packages-windows-x64
+          path: |
+            dist/codlivo-snake-windows-x64.zip
+            dist/codlivo-snake-windows-x64-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  android:
+    name: Android ARM64
+    needs: [verify, version]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.version.result == 'success' || needs.version.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Prepare the Android toolchain
+        run: |
+          flutter config --jdk-dir "$JAVA_HOME"
+          sdkmanager --install 'platforms;android-35' 'platforms;android-36' \
+            'build-tools;36.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358'
+          flutter pub get --enforce-lockfile
+      - name: Build and verify the ARM64 APK
+        shell: bash
+        env:
+          CODLIVO_ANDROID_KEYSTORE_BASE64: ${{ secrets.CODLIVO_ANDROID_KEYSTORE_BASE64 }}
+          CODLIVO_ANDROID_STORE_PASSWORD: ${{ secrets.CODLIVO_ANDROID_STORE_PASSWORD }}
+          CODLIVO_ANDROID_KEY_ALIAS: ${{ secrets.CODLIVO_ANDROID_KEY_ALIAS }}
+          CODLIVO_ANDROID_KEY_PASSWORD: ${{ secrets.CODLIVO_ANDROID_KEY_PASSWORD }}
+        run: |
+          name=codlivo-snake-android-arm64-test-signed.apk
+          if [[ -n "$CODLIVO_ANDROID_KEYSTORE_BASE64$CODLIVO_ANDROID_STORE_PASSWORD$CODLIVO_ANDROID_KEY_ALIAS$CODLIVO_ANDROID_KEY_PASSWORD" ]]; then
+            for secret in CODLIVO_ANDROID_KEYSTORE_BASE64 CODLIVO_ANDROID_STORE_PASSWORD CODLIVO_ANDROID_KEY_ALIAS CODLIVO_ANDROID_KEY_PASSWORD; do
+              if [[ -z "${!secret}" ]]; then
+                echo "::error::Android signing is incomplete. Configure $secret."
+                exit 1
+              fi
+            done
+            CODLIVO_ANDROID_KEYSTORE=$(mktemp "$RUNNER_TEMP/codlivo-keystore.XXXXXX")
+            export CODLIVO_ANDROID_KEYSTORE
+            trap 'rm -f "$CODLIVO_ANDROID_KEYSTORE"' EXIT
+            printf '%s' "$CODLIVO_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$CODLIVO_ANDROID_KEYSTORE"
+            test -s "$CODLIVO_ANDROID_KEYSTORE"
+            unset CODLIVO_ANDROID_KEYSTORE_BASE64
+            name=codlivo-snake-android-arm64.apk
+          else
+            echo '::notice::Building a test-signed APK. Configure the Android signing secrets for production distribution.'
+          fi
+
+          flutter build apk --release --target-platform android-arm64 --split-per-abi \
+            --dart-define="CODLIVO_REPOSITORY_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/$name"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "dist/$name"
+          unzip -Z1 "dist/$name" | grep -Fx 'lib/arm64-v8a/libapp.so'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codlivo-packages-android-arm64
+          path: dist/codlivo-snake-android-arm64*.apk
+          if-no-files-found: error
+          compression-level: 0
+
+  checksums:
+    name: Assemble distributions and SHA-256 checksums
+    needs: [linux, windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: codlivo-packages-*
+          merge-multiple: true
+          path: dist
+      - name: Verify the expected files and generate checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          apk=(codlivo-snake-android-arm64.apk codlivo-snake-android-arm64-test-signed.apk)
+          found=()
+          for candidate in "${apk[@]}"; do
+            [[ ! -f "$candidate" ]] || found+=("$candidate")
+          done
+          if [[ ${#found[@]} != 1 ]]; then
+            echo '::error::Expected exactly one Android ARM64 signing variant.'
+            exit 1
+          fi
+          files=(
+            "${found[0]}"
+            codlivo-snake-linux-x64.deb
+            codlivo-snake-linux-x64.tar.gz
+            codlivo-snake-windows-x64-setup.exe
+            codlivo-snake-windows-x64.zip
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codlivo-snake-distributions
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish the GitHub Release
+    needs: checksums
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: codlivo-snake-distributions
+          path: dist
+      - name: Upload assets and publish the release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          mapfile -t files < <(cut -c 67- SHA256SUMS.txt)
+          files+=(SHA256SUMS.txt)
+          notes="$RUNNER_TEMP/codlivo-release-notes.md"
+          if [[ -f codlivo-snake-android-arm64-test-signed.apk ]]; then
+            echo 'The Android ARM64 APK is test-signed. Android may require uninstalling it before installing a differently signed build.' > "$notes"
+          else
+            echo 'The Android ARM64 APK is signed with the configured release key.' > "$notes"
+          fi
+
+          if release=$(gh release view "$RELEASE_TAG" --json isDraft,assets); then
+            if [[ $(jq -r '.isDraft' <<< "$release") == false ]]; then
+              for file in "${files[@]}"; do
+                jq -e --arg name "$file" 'any(.assets[]; .name == $name)' <<< "$release" >/dev/null
+              done
+              gh release view "$RELEASE_TAG" --json url --jq '.url'
+              exit 0
+            fi
+            for variant in codlivo-snake-android-arm64.apk codlivo-snake-android-arm64-test-signed.apk; do
+              if [[ ! -f "$variant" ]] && jq -e --arg name "$variant" 'any(.assets[]; .name == $name)' <<< "$release" >/dev/null; then
+                gh release delete-asset "$RELEASE_TAG" "$variant" --yes
+              fi
+            done
+            gh release edit "$RELEASE_TAG" --notes-file "$notes"
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes \
+              --title "Codlivo Snake $RELEASE_TAG" --notes-file "$notes"
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+          gh release edit "$RELEASE_TAG" --draft=false
+          gh release view "$RELEASE_TAG" --json url --jq '.url'
