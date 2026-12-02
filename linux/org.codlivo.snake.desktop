@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Codlivo Snake
+Name[fa]=مار کادلیوو
+Comment=Play the classic Snake game
+Comment[fa]=بازی مار کلاسیک
+Exec=codlivo-snake
+Icon=org.codlivo.snake
+Terminal=false
+Categories=Game;ArcadeGame;
+StartupNotify=true
+StartupWMClass=org.codlivo.snake
